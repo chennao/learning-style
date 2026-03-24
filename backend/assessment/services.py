@@ -1,7 +1,6 @@
 import io
 import secrets
 from collections import defaultdict
-from datetime import datetime
 
 from django.conf import settings
 from django.db.models import Count
@@ -54,6 +53,10 @@ DIMENSION_METADATA = {
 }
 
 QUESTION_MAP = {question["id"]: question for question in QUESTION_BANK}
+DIMENSION_TOTALS = {
+    dimension_key: sum(1 for question in QUESTION_BANK if question["dimension"] == dimension_key)
+    for dimension_key in DIMENSION_METADATA
+}
 
 
 def build_questionnaire_payload():
@@ -87,6 +90,57 @@ def classify_strength(score_gap):
     return "强"
 
 
+def build_dimension_description(dimension):
+    side = (
+        f"{dimension['left_label']} {dimension['left_count']}"
+        if dimension["left_count"] >= dimension["right_count"]
+        else f"{dimension['right_label']} {dimension['right_count']}"
+    )
+    return (
+        f"在“{dimension['dimension_name']}”维度上，你更偏向{dimension['tendency_label']}，"
+        f"当前强度为{dimension['strength']}，本维度主导得分为 {side}。"
+    )
+
+
+def build_profile_description(dimensions):
+    return " ".join(build_dimension_description(dimension) for dimension in dimensions)
+
+
+def wrap_text_lines(text, font_name, font_size, max_width):
+    if not text:
+        return []
+
+    lines = []
+    for paragraph in str(text).splitlines() or [""]:
+        if not paragraph:
+            lines.append("")
+            continue
+
+        current = ""
+        for char in paragraph:
+            candidate = f"{current}{char}"
+            if current and pdfmetrics.stringWidth(candidate, font_name, font_size) > max_width:
+                lines.append(current)
+                current = char
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+    return lines
+
+
+def draw_wrapped_block(pdf, text, x, y, *, font_name, font_size, max_width, line_height):
+    pdf.setFont(font_name, font_size)
+    for line in wrap_text_lines(text, font_name, font_size, max_width):
+        if y <= 56:
+            pdf.showPage()
+            pdf.setFont(font_name, font_size)
+            y = 800
+        pdf.drawString(x, y, line)
+        y -= line_height
+    return y
+
+
 def score_answers(answer_map):
     # The scoring engine is intentionally pure so the same answer set always yields the same result.
     unanswered = get_unanswered_question_ids(answer_map)
@@ -112,6 +166,7 @@ def score_answers(answer_map):
     for dimension_key, metadata in DIMENSION_METADATA.items():
         left_count = tallies[dimension_key][metadata["left"]]
         right_count = tallies[dimension_key][metadata["right"]]
+        total_questions = DIMENSION_TOTALS[dimension_key]
         tendency = metadata["left"] if left_count >= right_count else metadata["right"]
         tendency_label = metadata["left_label"] if tendency == metadata["left"] else metadata["right_label"]
         score_gap = abs(left_count - right_count)
@@ -124,6 +179,7 @@ def score_answers(answer_map):
                 "right_label": metadata["right_label"],
                 "left_count": left_count,
                 "right_count": right_count,
+                "total_questions": total_questions,
                 "tendency": tendency,
                 "tendency_label": tendency_label,
                 "score_gap": score_gap,
@@ -145,6 +201,7 @@ def score_answers(answer_map):
     return {
         "questionnaire_version": QUESTIONNAIRE_VERSION,
         "summary": summary,
+        "profile_description": build_profile_description(dimensions),
         "dimensions": dimensions,
         "advice": advice,
         "profile": profile,
@@ -157,6 +214,7 @@ def generate_result_token():
 
 def serialize_result_payload(session, result):
     frontend_base = settings.ASSESSMENT_FRONTEND_BASE_URL.rstrip("/")
+    profile_description = build_profile_description(result.dimension_scores)
     return {
         "session_id": str(session.id),
         "questionnaire_version": session.questionnaire_version,
@@ -167,6 +225,7 @@ def serialize_result_payload(session, result):
         "result_url": f"{frontend_base}/result/{session.result_token}",
         "pdf_url": f"/api/v1/results/{session.result_token}/pdf/",
         "summary": result.summary,
+        "profile_description": profile_description,
         "dimensions": result.dimension_scores,
         "profile": result.dimension_tendencies,
         "advice": result.advice,
@@ -185,6 +244,7 @@ def render_pdf(session, result):
     register_pdf_font()
     buffer = io.BytesIO()
     pdf = canvas.Canvas(buffer, pagesize=A4)
+    content_width = A4[0] - 96
     pdf.setTitle("学习风格测评报告")
     pdf.setAuthor("在线所罗门学习风格测评器")
     pdf.setFont("STSong-Light", 18)
@@ -196,27 +256,52 @@ def render_pdf(session, result):
     pdf.drawString(48, 748, f"提交时间: {submitted_at}")
     pdf.drawString(48, 732, f"完成用时: {session.duration_seconds} 秒")
 
-    text = pdf.beginText(48, 704)
-    text.setFont("STSong-Light", 12)
-    text.textLine("结果概览")
-    text.setFont("STSong-Light", 10)
-    text.textLine(result.summary)
-    text.textLine("")
-    text.setFont("STSong-Light", 12)
-    text.textLine("四维度结果")
-    text.setFont("STSong-Light", 10)
+    y = 704
+    y = draw_wrapped_block(pdf, "结果概览", 48, y, font_name="STSong-Light", font_size=12, max_width=content_width, line_height=18)
+    y -= 4
+    y = draw_wrapped_block(pdf, result.summary, 48, y, font_name="STSong-Light", font_size=10, max_width=content_width, line_height=16)
+    y -= 4
+    y = draw_wrapped_block(
+        pdf,
+        build_profile_description(result.dimension_scores),
+        48,
+        y,
+        font_name="STSong-Light",
+        font_size=10,
+        max_width=content_width,
+        line_height=16,
+    )
+    y -= 8
+    y = draw_wrapped_block(pdf, "四维度结果", 48, y, font_name="STSong-Light", font_size=12, max_width=content_width, line_height=18)
+    y -= 4
     for dimension in result.dimension_scores:
-        text.textLine(
-            f"- {dimension['dimension_name']}：{dimension['tendency_label']}（强度：{dimension['strength']}，"
-            f"左侧 {dimension['left_count']} / 右侧 {dimension['right_count']}）"
+        y = draw_wrapped_block(
+            pdf,
+            (
+                f"- {dimension['dimension_name']}：{dimension['tendency_label']}（强度：{dimension['strength']}，"
+                f"{dimension['left_label']} {dimension['left_count']} / {dimension['right_label']} {dimension['right_count']}）"
+            ),
+            48,
+            y,
+            font_name="STSong-Light",
+            font_size=10,
+            max_width=content_width,
+            line_height=16,
         )
-    text.textLine("")
-    text.setFont("STSong-Light", 12)
-    text.textLine("个性化建议")
-    text.setFont("STSong-Light", 10)
+    y -= 8
+    y = draw_wrapped_block(pdf, "个性化建议", 48, y, font_name="STSong-Light", font_size=12, max_width=content_width, line_height=18)
+    y -= 4
     for index, item in enumerate(result.advice, start=1):
-        text.textLine(f"{index}. {item}")
-    pdf.drawText(text)
+        y = draw_wrapped_block(
+            pdf,
+            f"{index}. {item}",
+            48,
+            y,
+            font_name="STSong-Light",
+            font_size=10,
+            max_width=content_width,
+            line_height=16,
+        )
     pdf.showPage()
     pdf.save()
     buffer.seek(0)

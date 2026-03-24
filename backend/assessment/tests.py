@@ -2,7 +2,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from .models import AssessmentSession
-from .services import score_answers
+from .services import build_profile_description, score_answers, wrap_text_lines
 
 
 class AssessmentApiTests(TestCase):
@@ -48,3 +48,20 @@ class AssessmentApiTests(TestCase):
         pdf_response = self.client.get(f"/api/v1/results/{token}/pdf/")
         self.assertEqual(pdf_response.status_code, 200)
         self.assertEqual(pdf_response["Content-Type"], "application/pdf")
+
+    def test_wrap_text_lines_wraps_long_text(self):
+        lines = wrap_text_lines(
+            "这是一段用于验证 PDF 自动换行行为的长文本。" * 8,
+            "Helvetica",
+            10,
+            120,
+        )
+        self.assertGreater(len(lines), 1)
+
+    def test_profile_description_contains_all_dimensions(self):
+        scoring = score_answers({question_id: "A" for question_id in range(1, 45)})
+        description = build_profile_description(scoring["dimensions"])
+        self.assertIn("主动型 vs 反思型", description)
+        self.assertIn("感知型 vs 直觉型", description)
+        self.assertIn("视觉型 vs 言语型", description)
+        self.assertIn("序列型 vs 整体型", description)
